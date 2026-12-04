@@ -1566,14 +1566,10 @@ def reylex_callback():
     if request.method!='GET' or len(codes)!=1 or not _REYLEX_NONCE.fullmatch(codes[0]) or not _REYLEX_NONCE.fullmatch(verifier):
         return _reylex_denied()
     try:
-        # Match the already deployed Python service-binding calling convention.
-        response=run_sync(binding.fetch(_REYLEX_REDEEM,method='POST',redirect='error',
-            headers={'Content-Type':'application/json','Accept':'application/json'},
-            body=json.dumps({'code':codes[0],'verifier':verifier})))
-        if response.status!=200:
-            print("reylex_id_callback:broker_denied")
-            return _reylex_denied()
-        claims=json.loads(str(run_sync(response.text())))
+        # Use the named cross-language service RPC with primitive arguments.
+        # String results avoid transporting JS Request/Response objects into Flask.
+        assertion=run_sync(binding.redeem(codes[0],verifier))
+        claims=json.loads(str(assertion))
         if not isinstance(claims,dict):return _reylex_denied()
         cid=claims.get('company_id'); user_id=claims.get('user_id')
         if not isinstance(cid,str) or not isinstance(user_id,str) or not _REYLEX_UUID.fullmatch(cid) or not _REYLEX_UUID.fullmatch(user_id):

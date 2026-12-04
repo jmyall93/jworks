@@ -41,12 +41,11 @@ u='c'*8+'-cccc-cccc-cccc-'+'c'*12
 class Binding:
  def __init__(self):
   self.claims={'company_id':a,'user_id':u}; self.code=secrets.token_urlsafe(32);self.expected=None;self.used=False
- def fetch(self,url,**options):
-  assert url=='https://identity.jworks.internal/redeem' and options['redirect']=='error' and options['method']=='POST'
-  sent=json.loads(options['body'])
-  if self.used or sent!={'code':self.code,'verifier':self.expected}:return SimpleNamespace(status=403)
+ def redeem(self,code,verifier):
+  if self.used or code!=self.code or verifier!=self.expected:return 'null'
   self.used=True
-  return SimpleNamespace(status=200,text=lambda:json.dumps(self.claims))
+  return json.dumps(self.claims)
+
 def fixture():
  conn.executescript("""
  CREATE TABLE users(id TEXT PRIMARY KEY,username TEXT NOT NULL);
