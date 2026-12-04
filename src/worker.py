@@ -1566,15 +1566,13 @@ def reylex_callback():
     if request.method!='GET' or len(codes)!=1 or not _REYLEX_NONCE.fullmatch(codes[0]) or not _REYLEX_NONCE.fullmatch(verifier):
         return _reylex_denied()
     try:
-        from js import Object, Request as JsRequest
-        from pyodide.ffi import to_js
-        opts=to_js({
-            'method':'POST', 'redirect':'error',
-            'headers':{'Content-Type':'application/json','Accept':'application/json'},
-            'body':json.dumps({'code':codes[0],'verifier':verifier})
-        }, dict_converter=Object.fromEntries)
-        response=run_sync(binding.fetch(JsRequest.new(_REYLEX_REDEEM,opts)))
-        if response.status!=200:return _reylex_denied()
+        # Match the already deployed Python service-binding calling convention.
+        response=run_sync(binding.fetch(_REYLEX_REDEEM,method='POST',redirect='error',
+            headers={'Content-Type':'application/json','Accept':'application/json'},
+            body=json.dumps({'code':codes[0],'verifier':verifier})))
+        if response.status!=200:
+            print("reylex_id_callback:broker_denied")
+            return _reylex_denied()
         claims=json.loads(str(run_sync(response.text())))
         if not isinstance(claims,dict):return _reylex_denied()
         cid=claims.get('company_id'); user_id=claims.get('user_id')
@@ -1583,6 +1581,7 @@ def reylex_callback():
         sid=_reylex_make_session(cid,user_id)
         if not sid:return _reylex_denied()
     except Exception:
+        print("reylex_id_callback:internal_failure")
         # Authentication errors must never expose assertion codes or verifier values.
         return _reylex_denied()
     r=Response(status=302,headers={'Location':'/'})
