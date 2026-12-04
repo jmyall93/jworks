@@ -1,0 +1,9 @@
+# Company HQ provisioning
+
+The `jworks` Worker exports the named `CompanyHQ` WorkerEntrypoint; its ordinary Flask entrypoint serves no HQ endpoints. Bind this entrypoint only from the authenticated REYLEX Owner HQ Worker using binding name `JWORKS_ADMIN` and service `jworks`. The caller must authenticate its owner and supply the trusted `X-Reylex-Actor` header itself. The binding is infrastructure access, not delegated to public routes. Requests use base URL `https://jworks.hq.internal`.
+
+Apply additive migration `0015_company_hq_profiles.sql` before enabling the binding. Provisioned users use JWorks' existing username, company membership, subscription and password verifier tables, and can be found in the standalone JWorks owner console. The new table stores the optional HQ presentation information for newly provisioned records; legacy users without those fields return username as the display label and a null email. JWorks usernames remain globally unique. Company references in URLs use the internal company ID; the separate response `login_code` is what users type when signing in.
+
+Companies accept `id` (login code), `name`, `plan`, `seat_limit`, and an `administrator` user; bare GET lists companies and active seats. Company PATCH updates native company and subscription records. Company users support list, create and PATCH for admin/manager/user/viewer roles, active state and password resets. Passwords are never returned or audited. Seat limits and a last-administrator guard are enforced within the write transaction. The reserved JWORKS-OWNER tenant is not exposed. This does not add payment or billing integration.
+
+Run `python tests/company_hq_smoke.py` for the SQLite/D1-shaped smoke test. Separately test Cloudflare's named binding on an isolated deployment and verify the admin can sign in to JWorks before enabling production provisioning.
