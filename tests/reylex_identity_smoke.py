@@ -9,9 +9,9 @@ class App:
  def get(self,route):return lambda f:f
 app=App()
 class Response:
- def __init__(self,data='',status=200,headers=None):
+ def __init__(self,data='',status=200,headers=None,mimetype=None):
   self.data,self.status,self.headers=data,status,dict(headers or {})
-  self.cookies={};self.cleared=set()
+  self.cookies={};self.cleared=set();self.mimetype=mimetype
  def set_cookie(self,name,value,**opts):self.cookies[name]=(value,opts)
  def delete_cookie(self,name,**opts): self.cleared.add(name);assert opts['secure'] and opts['path']=='/'
 class Request:
@@ -77,10 +77,13 @@ def start_and_callback():
 def test():
  fixture()
  assert reylex_start().status==404
+ assert json.loads(reylex_status().data)=={'enabled':False}
  q('INSERT INTO sessions VALUES (?,?,?,?,?)','legacy-session',u,'legacy-csrf','2099-01-01T00:00:00Z',now())
  request.cookies={'jworks_session':'legacy-session'}
  assert current_user()['company_id']==a
  r=start_and_callback()
+ assert json.loads(reylex_status().data)=={'enabled':True}
+ assert reylex_status().headers['Cache-Control']=='no-store'
  assert r.status==302 and r.headers['Location']=='/' and _REYLEX_COOKIE in r.cleared
  assert reylex_callback().status==403
  sid,opts=r.cookies['jworks_session']

@@ -1542,6 +1542,10 @@ def _reylex_make_session(cid,user_id):
         return None
     return sid
 
+@app.get('/api/reylex/status')
+def reylex_status():
+    return _reylex_private(Response(json.dumps({'enabled': bool(_reylex_binding())}), mimetype='application/json'))
+
 @app.get('/api/reylex/start')
 def reylex_start():
     from base64 import urlsafe_b64encode
