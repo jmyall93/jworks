@@ -22,6 +22,7 @@
     }
   ],
   "services": [
+    { "binding": "REYLEX_ID", "service": "reylex-id", "entrypoint": "JworksIdentity" },
     {
       "binding": "AI",
       "service": "jworks-ai"
