@@ -48,6 +48,18 @@ def verify_password(p,stored):
 def current_user():
     sid=request.cookies.get('jworks_session');
     if not sid:return None
+    if sid.startswith(_REYLEX_SID_PREFIX):
+        cid=_reylex_session_company(sid)
+        if not cid or not _reylex_binding():return None
+        pinned=first("""SELECT u.id,u.username,s.csrf,s.expires_at,m.company_id,m.role,c.name AS company_name,
+            c.login_code,c.logo_data_url,c.report_footer,c.status AS company_status,c.inactivity_minutes
+            FROM sessions s JOIN users u ON u.id=s.user_id
+            JOIN company_memberships m ON m.user_id=u.id AND m.company_id=?
+            JOIN companies c ON c.id=m.company_id WHERE s.id=? AND s.expires_at>? AND """+_REYLEX_MEMBERSHIP,
+            cid,sid,now())
+        if not pinned:
+            q('DELETE FROM sessions WHERE id=?',sid)
+        return pinned
     r=first("SELECT u.id,u.username,s.csrf,s.expires_at,m.company_id,m.role,c.name AS company_name,c.login_code,c.logo_data_url,c.report_footer,c.status AS company_status,c.inactivity_minutes FROM sessions s JOIN users u ON u.id=s.user_id LEFT JOIN company_memberships m ON m.user_id=u.id AND m.status='active' LEFT JOIN companies c ON c.id=m.company_id WHERE s.id=? ORDER BY CASE m.role WHEN 'platform_owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END LIMIT 1",sid)
     if not r:return None
     if str(val(r,'expires_at',''))<now(): q('DELETE FROM sessions WHERE id=?',sid); return None
@@ -1473,3 +1485,106 @@ class _HQHandler:
 class CompanyHQ(WorkerEntrypoint):
     async def fetch(self, request):
         return await _HQHandler(self.env).fetch(request)
+
+
+# Opt-in REYLEX ID pilot. The binding is intentionally absent in production.
+# SSO sessions are pinned to one ordinary company for their entire lifetime.
+_REYLEX_NONCE = re.compile(r'[A-Za-z0-9_-]{43}\Z')
+_REYLEX_UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z')
+_REYLEX_SID_PREFIX = 'rxi1.'
+_REYLEX_COOKIE = '__Host-jworks_reylex_verifier'
+_REYLEX_LAUNCH = 'https://reylex-id.jeffmyall6.workers.dev/identity/launch'
+_REYLEX_REDEEM = 'https://identity.jworks.internal/redeem'
+_REYLEX_TTL_SECONDS = 30 * 60
+_REYLEX_MEMBERSHIP = """
+    m.status='active' AND m.role IN ('admin','manager','user','viewer')
+    AND c.status IN ('active','trial') AND c.id<>'jworks-owner-company'
+    AND UPPER(c.login_code)<>'JWORKS-OWNER'
+    AND NOT EXISTS (SELECT 1 FROM company_memberships other
+        WHERE other.user_id=m.user_id AND other.company_id<>m.company_id)
+"""
+
+def _reylex_session_company(sid):
+    parts = sid.split('.')
+    if len(parts) == 3 and _REYLEX_UUID.fullmatch(parts[1]) and _REYLEX_NONCE.fullmatch(parts[2]):
+        return parts[1]
+    return None
+
+def _reylex_binding():
+    try:
+        return getattr(env(), 'REYLEX_ID', None)
+    except Exception:
+        return None
+
+def _reylex_private(response,clear=False):
+    response.headers['Cache-Control'] = 'no-store'
+    response.headers['Referrer-Policy'] = 'no-referrer'
+    if clear:
+        response.delete_cookie(_REYLEX_COOKIE, path='/', secure=True, httponly=True, samesite='Lax')
+    return response
+
+def _reylex_unavailable():
+    return _reylex_private(Response('REYLEX ID is not enabled in this workspace.', status=404))
+
+def _reylex_denied():
+    return _reylex_private(Response('Unable to sign in with REYLEX ID. Start again or use your JWorks login.', status=403), clear=True)
+
+def _reylex_make_session(cid,user_id):
+    sid=_REYLEX_SID_PREFIX+cid+'.'+secrets.token_urlsafe(32)
+    csrf=secrets.token_urlsafe(24)
+    exp=(datetime.now(timezone.utc)+timedelta(seconds=_REYLEX_TTL_SECONDS)).replace(microsecond=0).isoformat().replace('+00:00','Z')
+    issued=q("""INSERT INTO sessions(id,user_id,csrf,expires_at,created_at)
+        SELECT ?,u.id,?,?,? FROM users u
+        JOIN company_memberships m ON m.user_id=u.id
+        JOIN companies c ON c.id=m.company_id WHERE u.id=? AND c.id=? AND """+_REYLEX_MEMBERSHIP,
+        sid,csrf,exp,now(),user_id,cid)
+    if val(val(issued,'meta'), 'changes', 0) != 1:
+        return None
+    return sid
+
+@app.get('/api/reylex/status')
+def reylex_status():
+    return _reylex_private(Response(json.dumps({'enabled': bool(_reylex_binding())}), mimetype='application/json'))
+
+@app.get('/api/reylex/start')
+def reylex_start():
+    from base64 import urlsafe_b64encode
+    if not _reylex_binding():return _reylex_unavailable()
+    if request.method!='GET':return _reylex_denied()
+    verifier=secrets.token_urlsafe(32)
+    challenge=urlsafe_b64encode(hashlib.sha256(verifier.encode('ascii')).digest()).decode('ascii').rstrip('=')
+    r=Response(status=302,headers={'Location':_REYLEX_LAUNCH+'?product=jworks&challenge='+challenge})
+    r.set_cookie(_REYLEX_COOKIE,verifier,max_age=300,httponly=True,secure=True,samesite='Lax',path='/')
+    return _reylex_private(r)
+
+@app.get('/api/reylex/callback')
+def reylex_callback():
+    binding=_reylex_binding()
+    if not binding:return _reylex_unavailable()
+    codes=request.args.getlist('code')
+    verifier=request.cookies.get(_REYLEX_COOKIE,'')
+    if request.method!='GET' or len(codes)!=1 or not _REYLEX_NONCE.fullmatch(codes[0]) or not _REYLEX_NONCE.fullmatch(verifier):
+        return _reylex_denied()
+    try:
+        from js import Object, Request as JsRequest
+        from pyodide.ffi import to_js
+        opts=to_js({
+            'method':'POST', 'redirect':'error',
+            'headers':{'Content-Type':'application/json','Accept':'application/json'},
+            'body':json.dumps({'code':codes[0],'verifier':verifier})
+        }, dict_converter=Object.fromEntries)
+        response=run_sync(binding.fetch(JsRequest.new(_REYLEX_REDEEM,opts)))
+        if response.status!=200:return _reylex_denied()
+        claims=json.loads(str(run_sync(response.text())))
+        if not isinstance(claims,dict):return _reylex_denied()
+        cid=claims.get('company_id'); user_id=claims.get('user_id')
+        if not isinstance(cid,str) or not isinstance(user_id,str) or not _REYLEX_UUID.fullmatch(cid) or not _REYLEX_UUID.fullmatch(user_id):
+            return _reylex_denied()
+        sid=_reylex_make_session(cid,user_id)
+        if not sid:return _reylex_denied()
+    except Exception:
+        # Authentication errors must never expose assertion codes or verifier values.
+        return _reylex_denied()
+    r=Response(status=302,headers={'Location':'/'})
+    r.set_cookie('jworks_session',sid,max_age=_REYLEX_TTL_SECONDS,httponly=True,secure=True,samesite='Lax',path='/')
+    return _reylex_private(r,clear=True)
