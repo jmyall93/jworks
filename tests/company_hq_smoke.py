@@ -86,7 +86,10 @@ if __name__=='__main__':
  source=(root/'src'/'worker.py').read_text(encoding='utf-8')
  compile(source,'src/worker.py','exec')
  exec(source[source.index('_PASSWORD_ROUNDS='):source.index('def current_user():')])
- exec(source[source.index('# Private REYLEX Company HQ adapter.'):])
+ # This fixture imports only the private HQ adapter, not Flask routes that follow it.
+ start=source.index('# Private REYLEX Company HQ adapter.')
+ end=source.find('# Opt-in REYLEX ID pilot.',start)
+ exec(source[start:end if end!=-1 else len(source)])
  migrations=['0005_v11_multicompany.sql','0012_v13_2_owner_control_plane.sql','0015_company_hq_profiles.sql']
  MIGRATIONS='\n'.join((root/'migrations'/p).read_text(encoding='utf-8') for p in migrations)
  asyncio.run(run())
