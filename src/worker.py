@@ -1293,3 +1293,183 @@ def jw142_files_download(fid):
     f=first('SELECT f.name,f.mime,f.data FROM field_report_files f JOIN field_reports r ON r.id=f.report_id WHERE f.id=? AND r.owner_id=?',fid,str(u.id))
     if not f:return jsonify(error='Attachment not found'),404
     return jsonify(name=val(f,'name'),mime=val(f,'mime'),data=val(f,'data'))
+
+
+# Private REYLEX Company HQ adapter. This named entrypoint is not mounted on Flask
+# or routable from the public internet. Bind only from the authenticated HQ Worker.
+from workers import WorkerEntrypoint, Response as _HQResponse
+from urllib.parse import urlsplit
+from js import Array as _JSArray
+
+_HQ_ROLES = ('admin', 'manager', 'user', 'viewer')
+_HQ_ID = re.compile(r'[A-Za-z0-9_-]{2,64}\Z')
+_HQ_EMAIL = re.compile(r'[^\s@]+@[^\s@]+\.[^\s@]+\Z')
+_HQ_USERNAME = re.compile(r'[A-Za-z0-9._-]{3,64}\Z')
+
+class _HQError(Exception):
+    def __init__(self, status, message):
+        self.status, self.message = status, message
+
+def _hq_str(d,key,minimum,maximum):
+    raw=d.get(key)
+    if not isinstance(raw,str) or not minimum<=len(raw.strip())<=maximum:
+        raise _HQError(400,'Invalid '+key)
+    return raw.strip()
+
+def _hq_user(d,role):
+    if not isinstance(d,dict):raise _HQError(400,'Invalid user')
+    name=_hq_str(d,'name',1,120)
+    username=_hq_str(d,'username',3,64)
+    email=_hq_str(d,'email',3,254)
+    if not _HQ_USERNAME.fullmatch(username) or not _HQ_EMAIL.fullmatch(email) or role not in _HQ_ROLES:
+        raise _HQError(400,'Invalid username, email or role')
+    return name,username,email,_hq_password(d.get('password'))
+
+def _hq_password(raw):
+    if not isinstance(raw,str) or not 12<=len(raw)<=128 or not raw.strip():
+        raise _HQError(400,'Use a strong password of 12 to 128 characters')
+    return hash_password(raw)
+
+def _hq_company(d):
+    name=_hq_str(d,'name',2,120); plan=_hq_str(d,'plan',1,64); seats=d.get('seat_limit')
+    if type(seats) is not int or not 1<=seats<=10000:
+        raise _HQError(400,'Seat limit must be a whole number between 1 and 10000')
+    return name,plan,seats
+
+def _hq_response(data,status=200):
+    return _HQResponse(json.dumps(data),status=status,headers={'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'})
+
+class _HQHandler:
+    def __init__(self,env):
+        self.env = env
+
+    async def fetch(self, req):
+        try:
+            url=urlsplit(str(req.url)); actor=req.headers.get('X-Reylex-Actor')
+            if (url.scheme,url.netloc)!=('https','jworks.hq.internal') or url.query or not isinstance(actor,str) or not 1<=len(actor)<=254:
+                raise _HQError(404,'Not found')
+            d={}
+            method=str(req.method)
+            if method in ('POST','PATCH'):
+                ct=str(req.headers.get('Content-Type') or '').split(';',1)[0].strip().lower()
+                if ct!='application/json':raise _HQError(415,'Provide a JSON body')
+                try:
+                    raw=await req.text()
+                    if len(raw)>10000:raise _HQError(413,'Request too large')
+                    d=json.loads(raw)
+                    if not isinstance(d,dict):raise ValueError()
+                except _HQError:raise
+                except Exception:raise _HQError(400,'Invalid JSON body')
+            data,status=await self._route(method,url.path,d,actor)
+            return _hq_response(data,status)
+        except _HQError as error:
+            return _hq_response({'error':error.message},error.status)
+        except Exception as exc:
+            msg=str(exc)
+            if 'UNIQUE constraint failed' in msg:
+                return _hq_response({'error':'That company login code or username is already in use.'},409)
+            if 'NOT NULL constraint failed: company_memberships.role' in msg or 'NOT NULL constraint failed: companies.name' in msg:
+                return _hq_response({'error':'The requested change exceeds the available seats.'},409)
+            if 'NOT NULL constraint failed: company_memberships.status' in msg:
+                return _hq_response({'error':'Keep at least one active administrator in this company.'},409)
+            if 'NOT NULL constraint failed: users.password_hash' in msg:
+                return _hq_response({'error':'Reset this shared account in the JWorks owner console.'},409)
+            return _hq_response({'error':'JWorks couldn’t complete this request.'},503)
+
+    def _stmt(self,sql,*args):
+        return self.env.DB.prepare(sql).bind(*args)
+
+    async def _rows(self,sql,*args):
+        r=await self._stmt(sql,*args).all()
+        return [dict(py(v)) for v in py(r.results)]
+
+    async def _one(self,sql,*args):
+        return await self._stmt(sql,*args).first()
+
+    async def _batch(self,*statements):
+        arr=_JSArray.new()
+        for sql,args in statements:
+            arr.push(self._stmt(sql,*args))
+        await self.env.DB.batch(arr)
+
+    def _audit(self,actor,action,kind,idv):
+        return ('INSERT INTO platform_audit(id,actor_user_id,action,target_type,target_id,detail,created_at) VALUES(?,?,?,?,?,?,?)',(uid(),'company-hq:'+actor,action,kind,idv,'REYLEX Company HQ',now()))
+
+    def _profile(self,cid,uidv,name,email):
+        return ('INSERT INTO company_hq_user_profiles(company_id,user_id,name,email) VALUES(?,?,?,?)',(cid,uidv,name,email))
+
+    async def _route(self,method,path,d,actor):
+        code_clause="WHERE c.login_code<>'JWORKS-OWNER'"
+        if path=='/companies':
+            if method=='GET':
+                return {'companies':await self._rows("SELECT c.id,c.login_code,c.name,c.plan,c.seat_limit,(SELECT count(*) FROM company_memberships m WHERE m.company_id=c.id AND m.status='active') active_users FROM companies c "+code_clause+" ORDER BY c.name,c.id")},200
+            if method=='POST':
+                code=_hq_str(d,'id',2,64).upper()
+                if not _HQ_ID.fullmatch(code) or code=='JWORKS-OWNER':
+                    raise _HQError(400,'Invalid or reserved company login code')
+                name,plan,seats=_hq_company(d)
+                an,au,ae,aph=_hq_user(d.get('administrator'),'admin')
+                cid,aid,ts=uid(),uid(),now()
+                await self._batch(
+                    ('INSERT INTO companies(id,login_code,name,status,plan,seat_limit,created_at) VALUES(?,?,?,?,?,?,?)',(cid,code,name,'active',plan,seats,ts)),
+                    ('INSERT INTO subscriptions(id,company_id,status,plan,seat_limit,starts_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',(uid(),cid,'active',plan,seats,ts,ts,ts)),
+                    ('INSERT INTO users(id,username,password_hash,created_at) VALUES(?,?,?,?)',(aid,au,aph,ts)),
+                    ('INSERT INTO company_memberships(company_id,user_id,role,status,created_at) VALUES(?,?,?,?,?)',(cid,aid,'admin','active',ts)),
+                    self._profile(cid,aid,an,ae),self._audit(actor,'company.created','company',cid))
+                return {'id':cid,'login_code':code,'user_id':aid},201
+            raise _HQError(405,'Method not allowed')
+        parts=path.split('/')
+        if len(parts) not in (3,4,5) or parts[:2]!=['','companies'] or not _HQ_ID.fullmatch(parts[2]) or (len(parts)>3 and parts[3]!='users'):
+            raise _HQError(404,'Not found')
+        cid=parts[2]
+        c=await self._one("SELECT id FROM companies WHERE id=? AND login_code<>'JWORKS-OWNER'",cid)
+        if not c:raise _HQError(404,'Company not found')
+        if len(parts)==3 and method=='PATCH':
+            name,plan,seats=_hq_company(d)
+            await self._batch(
+                ("UPDATE companies SET name=CASE WHEN (SELECT count(*) FROM company_memberships WHERE company_id=? AND status='active') <= ? THEN ? ELSE NULL END,plan=?,seat_limit=? WHERE id=?", (cid,seats,name,plan,seats,cid)),
+                ('UPDATE subscriptions SET plan=?,seat_limit=?,updated_at=? WHERE company_id=?',(plan,seats,now(),cid)),
+                self._audit(actor,'company.updated','company',cid))
+            return {'ok':True},200
+        if len(parts)==4:
+            if method=='GET':
+                found=await self._rows("SELECT u.id,u.username,COALESCE(p.name,u.username) name,p.email,m.role,m.status FROM users u JOIN company_memberships m ON m.user_id=u.id LEFT JOIN company_hq_user_profiles p ON p.company_id=m.company_id AND p.user_id=m.user_id WHERE m.company_id=? ORDER BY u.username",cid)
+                for item in found:item['active']=item.pop('status')=='active'
+                return {'users':found},200
+            if method=='POST':
+                name,username,email,pw=_hq_user(d,d.get('role'))
+                i,ts=uid(),now()
+                await self._batch(
+                    ('INSERT INTO users(id,username,password_hash,created_at) VALUES(?,?,?,?)',(i,username,pw,ts)),
+                    ("INSERT INTO company_memberships(company_id,user_id,role,status,created_at) VALUES(?,?,CASE WHEN (SELECT count(*) FROM company_memberships WHERE company_id=? AND status='active') < (SELECT seat_limit FROM companies WHERE id=?) THEN ? ELSE NULL END,'active',?)",(cid,i,cid,cid,d['role'],ts)),
+                    self._profile(cid,i,name,email),self._audit(actor,'user.created','user',i))
+                return {'id':i},201
+        if len(parts)==5 and method=='PATCH' and _HQ_ID.fullmatch(parts[4]):
+            i=parts[4]; role=d.get('role'); active=d.get('active')
+            if role not in _HQ_ROLES or not isinstance(active,bool):
+                raise _HQError(400,'Invalid role or active status')
+            m=await self._one('SELECT role,status FROM company_memberships WHERE company_id=? AND user_id=?',cid,i)
+            if not m:raise _HQError(404,'User not found in this company')
+            if str(val(m,'role','')) not in _HQ_ROLES:raise _HQError(403,'This protected account cannot be edited')
+            extra=[]
+            if 'password' in d:
+                # JWorks credentials are global. Refuse to rotate a user from a
+                # tenant dialog if they are also linked to another company.
+                n=await self._one('SELECT count(*) AS n FROM company_memberships WHERE user_id=?',i)
+                if int(val(n,'n',0))!=1:raise _HQError(409,'Reset this shared account in the JWorks owner console.')
+                extra.append(('UPDATE users SET password_hash=CASE WHEN (SELECT count(*) FROM company_memberships WHERE user_id=?)=1 AND EXISTS(SELECT 1 FROM company_memberships WHERE company_id=? AND user_id=? AND role IN (\'admin\',\'manager\',\'user\',\'viewer\')) THEN ? ELSE NULL END WHERE id=?',(i,cid,i,_hq_password(d['password']),i)))
+            await self._batch(
+                ("""UPDATE company_memberships
+                    SET role=CASE WHEN status<>'active' AND ?='active' AND (SELECT count(*) FROM company_memberships WHERE company_id=? AND status='active') >= (SELECT seat_limit FROM companies WHERE id=?) THEN NULL ELSE ? END,
+                        status=CASE WHEN role='admin' AND status='active' AND (?<>'admin' OR ?<>'active') AND NOT EXISTS(SELECT 1 FROM company_memberships WHERE company_id=? AND user_id<>? AND role='admin' AND status='active') THEN NULL ELSE ? END
+                    WHERE company_id=? AND user_id=? AND role IN ('admin','manager','user','viewer')""",
+                    ('active' if active else 'disabled',cid,cid,role,role,'active' if active else 'disabled',cid,i,'active' if active else 'disabled',cid,i)),
+                *extra,
+                ('DELETE FROM sessions WHERE user_id=?',(i,)),
+                self._audit(actor,'user.updated','user',i))
+            return {'ok':True},200
+        raise _HQError(405,'Method not allowed')
+
+class CompanyHQ(WorkerEntrypoint):
+    async def fetch(self, request):
+        return await _HQHandler(self.env).fetch(request)
